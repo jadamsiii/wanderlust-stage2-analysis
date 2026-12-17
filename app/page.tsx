@@ -16,11 +16,20 @@ type FactKey = "propertyType" | "bedrooms" | "fullBaths" | "halfBaths" | "square
 type Fact = { key: FactKey; label: string; aiValue: string; confirmedValue: string; conflict?: boolean; sources?: string[] };
 type EvidenceImage = { url: string; source?: string; date?: string; label?: string };
 type GradeRow = { label: string; value: string; confidence: Confidence; reason?: string; images?: EvidenceImage[] };
-type UploadedImage = { fileId: string; thumbnailFileId?: string; name: string; kind: "datascout" | "property"; viewUrl: string; folderId: string };
+type UploadedImage = { fileId: string; thumbnailFileId?: string; name: string; kind: "datascout" | "property" | "prewalk"; viewUrl: string; folderId: string };
+type PreWalkSummary = { text: string; walkDate?: string; changes: string[] };
+type PreWalkResult = {
+  walkDate?: string; walkTime?: string; notesLine?: string;
+  watch?: {photo: number | null; observation: string; check: string}[];
+  questions?: string[];
+  conflicts?: {field:string; internal:string; public:string; internalSource:string; publicSource:string}[];
+  changes?: {group:string; label:string; before:string; after:string; reason:string}[];
+};
 type ResearchTiming = { operation: "initial" | "configuration"; seconds: number; completedAt: string };
 type ArvResult = { lowPsf: number; lowTotal: number; highPsf: number; highTotal: number; ceiling: number; ceilingReason?: string; confidence: Confidence };
 type CurrentListing = { status: "On Market" | "Not Listed" | "Unknown"; price: number; source: string; url?: string; verifiedAt?: string; conflict?: boolean };
 type Analysis = {
+  evaluatorNotes?: string; preWalkSummary?: PreWalkSummary;
   id?: string; address: string; ownership: string; createdAt?: string; updatedAt?: string;
   facts: Fact[]; arv: ArvResult; construction: GradeRow[]; constructionTotal: string;
   constructionConfidence: Confidence; intangibles: GradeRow[]; additional: GradeRow[];
@@ -33,7 +42,7 @@ type Analysis = {
 };
 type ArchiveItem = { id: string; address: string; createdAt: string; arvLow?: number; arvHigh?: number };
 
-const STEPS = ["Start Analysis", "Confirm Configuration", "Preliminary ARV", "Construction Grade", "Intangible Grading", "Additional Steps"];
+const STEPS = ["Start Analysis", "Confirm Configuration", "Preliminary ARV", "Construction Grade", "Intangible Grading", "Additional Steps", "Pre-Walk Summary"];
 const EMPTY_ANALYSIS: Analysis = {
   address: "", ownership: "", facts: [],
   arv: { lowPsf: 0, lowTotal: 0, highPsf: 0, highTotal: 0, ceiling: 0, confidence: "Unknown" },
@@ -49,6 +58,44 @@ const RECIPIENTS = [
 ];
 
 function money(value: number) { return value ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(value) : "—"; }
+function formatPreWalk(analysis: Analysis, result: PreWalkResult): PreWalkSummary {
+  const clean = (value: unknown, max = 180) => typeof value === "string" ? value.trim().replace(/\s+/g, " ").slice(0, max) : "";
+  const list = <T,>(value: T[] | undefined): T[] => Array.isArray(value) ? value.filter(Boolean) : [];
+  const notes = analysis.evaluatorNotes || "";
+  const exact = (value: unknown) => { const line = clean(value, 60); return line && notes.includes(line) ? line : ""; };
+  const walkDate = exact(result.walkDate);
+  const walkTime = exact(result.walkTime);
+  const photos = (analysis.uploadedImages || []).filter((image) => image.kind === "prewalk");
+  const get = (key: FactKey, suffix: string) => {
+    const val = clean(analysis.facts.find((fact) => fact.key === key)?.confirmedValue);
+    return val && val.toLowerCase() !== "unknown" ? val + suffix : "";
+  };
+  const occupancy = analysis.additional.find((row) => row.label === "Vacant")?.value || "Occupancy unknown";
+  const listing = analysis.currentListing;
+  const listingText = listing?.status === "On Market" ? "Listed" + (listing.price > 0 ? " at " + money(listing.price) : "")
+    : listing?.status === "Not Listed" ? "Not listed" : "Listing status unverified";
+  const conflicts = list(result.conflicts).slice(0, 8).filter((row) => clean(row.field) && clean(row.internal) && clean(row.public)).map((row) =>
+    `• ${clean(row.field)}: ${clean(row.internalSource, 100) || "Internal evidence"} says ${clean(row.internal, 90)}; ${clean(row.publicSource, 120) || "Public evidence"} says ${clean(row.public, 90)}.`);
+  const watch = list(result.watch).slice(0, 6).filter((row) =>
+    clean(row.observation) && clean(row.check) && (row.photo === null ? Boolean(notes.trim()) : Number.isInteger(row.photo) && row.photo >= 1 && row.photo <= photos.length)
+  ).map((row) => `• ${row.photo === null ? "Evaluator notes" : "Photo " + row.photo}: ${clean(row.observation, 115)} — ${clean(row.check, 105)}`);
+  const questions = list(result.questions).map((q) => clean(q, 115)).filter(Boolean).slice(0, 3);
+  const changes = list(result.changes).slice(0, 12).filter((row) =>
+    ["facts", "construction", "intangibles", "additional"].includes(row.group) && clean(row.label) && clean(row.after) && clean(row.before) !== clean(row.after)
+  ).map((row) => `${clean(row.label)}: ${clean(row.before)} → ${clean(row.after)}. ${clean(row.reason)}`);
+  const basics = [get("bedrooms", " bd"), get("fullBaths", " full ba"), get("halfBaths", " half ba"), get("squareFeet", ""), get("stories", " stories"), get("basement", " (basement)"), get("lotSize", ""), get("parking", "")].filter(Boolean);
+  return {walkDate, changes, text: [
+    "PRE-WALK SUMMARY - " + analysis.address,
+    [walkDate || walkTime ? "Walk: " + [walkDate, walkTime].filter(Boolean).join(" ") : "", occupancy, listingText].filter(Boolean).join(" · "),
+    "The basics: " + (basics.join(" · ") || "Configuration unverified"),
+    "Numbers: " + (analysis.arv.lowTotal && analysis.arv.highTotal ? `ARV ${money(analysis.arv.lowTotal)}–${money(analysis.arv.highTotal)} (${analysis.arv.confidence.toLowerCase()} confidence)` : "ARV unverified"),
+    "Conflicts to settle:", ...(conflicts.length ? conflicts : ["None identified in the final evidence review."]),
+    "Watch for on the walk:", ...(!photos.length ? ["No photo evidence was provided on the Pre-Walk Summary page."] : []),
+    ...(watch.length ? watch : photos.length ? ["No specific observations were supported by the submitted photos."] : []),
+    ...(questions.length ? ["Questions for the owner or agent:", ...questions.map((q) => "• " + q)] : []),
+    "From Nidia’s notes: " + (notes.trim() ? clean(result.notesLine) || clean(notes) : "No notes provided."),
+  ].join("\n")};
+}
 function elapsedTime(seconds: number) { return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`; }
 function factSnapshot(facts: Fact[]) { return Object.fromEntries(facts.map((fact) => [fact.key, fact.confirmedValue.trim()])); }
 function confidenceTone(value: Confidence) { return value === "High" ? "confidence-high" : value === "Moderate" ? "confidence-moderate" : "confidence-low"; }
@@ -60,14 +107,17 @@ async function api(action: string, payload: Record<string, unknown> = {}) {
   return result;
 }
 async function runBackground(action: "startAnalyze" | "startRecalculate" | "startCompleteGrades", payload: Record<string, unknown>, address: string, ownership: string) {
+  return pollBackground<Analysis>(action, payload, {address, ownership});
+}
+async function pollBackground<T>(action: string, payload: Record<string, unknown>, context: Record<string, unknown>) {
   const started = await api(action, payload);
   const jobId = started.job?.id;
   if (!jobId) throw new Error("The Stage 2 service did not start a research job.");
   const deadline = Date.now() + 10 * 60 * 1000;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
-    const result = await api("poll", { jobId, address, ownership });
-    if (result.job?.status === "completed" && result.job.analysis) return result.job.analysis as Analysis;
+    const result = await api("poll", { jobId, ...context });
+    if (result.job?.status === "completed" && result.job.analysis) return result.job.analysis as T;
   }
   throw new Error("The Stage 2 research exceeded ten minutes. Please try again.");
 }
@@ -133,7 +183,7 @@ export default function Home() {
 
   const progress = ((step + 1) / STEPS.length) * 100;
   const canContinue = useMemo(() => step === 0 ? analysis.address.trim().length > 5 : step === 1 ? analysis.facts.length > 0 && analysis.facts.every((fact) => fact.confirmedValue.trim()) : true, [analysis, step]);
-  function updateFact(key: FactKey, value: string) { setAnalysis((current) => ({ ...current, facts: current.facts.map((fact) => fact.key === key ? { ...fact, confirmedValue: value } : fact) })); }
+  function updateFact(key: FactKey, value: string) { setAnalysis((current) => ({ ...current, preWalkSummary: undefined, facts: current.facts.map((fact) => fact.key === key ? { ...fact, confirmedValue: value } : fact) })); }
   function beginResearch(phase: string) { setResearchPhase(phase); setElapsedSeconds(0); setOperationStartedAt(Date.now()); }
   function endResearch() { setOperationStartedAt(null); setResearchPhase(""); }
   async function persistDraft(nextAnalysis: Analysis): Promise<Analysis> {
@@ -155,7 +205,7 @@ export default function Home() {
     const thumbnailDataUrl = await reportImageDataUrl(file);
     const id = draftId || crypto.randomUUID();
     if (!draftId) setDraftId(id);
-    const result = await api("uploadImage", { draftId: id, address: analysis.address, kind, fileName: file.name, originalDataUrl, thumbnailDataUrl });
+    const result = await api("uploadImage", { draftId: id, address: analysis.address, kind, fileName: file.name, originalDataUrl, thumbnailDataUrl, archiveFolderId: analysis.archiveFolderId });
     return { image: result.image as UploadedImage, analysisDataUrl: thumbnailDataUrl };
   }
   async function addDataScout(file: File) {
@@ -187,6 +237,8 @@ export default function Home() {
       const completedAt = new Date().toISOString();
       const nextAnalysis: Analysis = {
         ...researched,
+        preWalkSummary: undefined,
+        evaluatorNotes: undefined,
         address,
         ownership,
         construction: completed.construction,
@@ -244,13 +296,40 @@ export default function Home() {
       for (const file of Array.from(files).slice(0, 6)) uploaded.push(await archiveUpload(file, "property"));
       const images = uploaded.map((item) => item.analysisDataUrl);
       const result = await api("analyzeImages", { analysis, images });
-      const nextAnalysis = { ...result.analysis, uploadedImages: [...(analysis.uploadedImages || []), ...uploaded.map((item) => item.image)] } as Analysis;
+      const nextAnalysis = { ...result.analysis, evaluatorNotes: analysis.evaluatorNotes, preWalkSummary: undefined, uploadedImages: [...(analysis.uploadedImages || []), ...uploaded.map((item) => item.image)] } as Analysis;
       const saved = await persistDraft(nextAnalysis);
       setAnalysis(saved);
     }
     catch (error) { setMessage(error instanceof Error ? error.message : "Unable to analyze the uploaded images."); } finally { setBusy(false); }
   }
+  async function addPreWalkFiles(files: FileList | null) {
+    if (!files?.length) return;
+    const existing = analysis.uploadedImages || [];
+    if (files.length + existing.filter((image) => image.kind === "prewalk").length > 10) { setMessage("Add up to 10 pre-walk images total."); return; }
+    setBusy(true); setMessage("");
+    const uploaded: UploadedImage[] = [];
+    try {
+      for (const file of Array.from(files)) uploaded.push((await archiveUpload(file, "prewalk")).image);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Unable to archive pre-walk evidence.");
+    } finally {
+      if (uploaded.length) setAnalysis(await persistDraft({ ...analysis, preWalkSummary: undefined, uploadedImages: [...existing, ...uploaded] }));
+      setBusy(false);
+    }
+  }
+  async function preparePreWalk() {
+    setBusy(true); setMessage(""); beginResearch("Preparing Pre-Walk Summary");
+    try {
+      const draft = await persistDraft({ ...analysis, preWalkSummary: undefined });
+      if (!draft.archiveFolderId) throw new Error("The analysis could not be saved to Drive.");
+      const result = await pollBackground<PreWalkResult>("startPreWalk", {analysis: draft}, {mode:"preWalk"});
+      const summary = formatPreWalk(draft, result);
+      setAnalysis(await persistDraft({ ...draft, preWalkSummary: summary }));
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Unable to prepare the Pre-Walk Summary."); }
+    finally { endResearch(); setBusy(false); }
+  }
   async function finishAnalysis(sendEmail: boolean) {
+    if (!analysis.preWalkSummary) return;
     setBusy(true); setMessage("");
     try {
       const completed = { ...analysis, status: "completed" as const, updatedAt: new Date().toISOString() };
@@ -287,7 +366,7 @@ export default function Home() {
     <main className="app-shell">
       <header className="app-header">
         <div className="brand-mark">W</div>
-        <div><p className="eyebrow">Wanderlust Intelligence Platform</p><h1>Stage 2 Analysis <span className="build-number">Build 10</span></h1></div>
+        <div><p className="eyebrow">Wanderlust Intelligence Platform</p><h1>Stage 2 Analysis <span className="build-number">Build 11</span></h1></div>
         <div className="header-actions"><Button variant="outline" onClick={openArchive}><FileArchive size={16} /> Open Previous</Button><Button variant="ghost" onClick={newAnalysis}>New Analysis</Button></div>
       </header>
       <section className="workspace">
@@ -317,7 +396,23 @@ export default function Home() {
           {step === 5 && <Screen title="Additional Stage 2 Steps" subtitle="Final researched starting points for the remaining Master Suite fields."><GradeTable rows={analysis.additional} includeReason /><div className="finish-note"><ShieldCheck size={20} /><span>Review the suggestions, then create the dated PDF report and save the complete record to the Stage 2 Analysis Archive.</span></div><section className="delivery-card"><div className="delivery-heading"><Mail size={20} /><div><h3>Report delivery</h3><p>Select everyone who should receive the completed PDF.</p></div></div><div className="recipient-grid">{RECIPIENTS.map((recipient) => <label key={recipient.email} className="recipient-option"><Checkbox checked={selectedRecipients.includes(recipient.email)} onCheckedChange={(checked) => toggleRecipient(recipient.email, checked === true)} /><span><strong>{recipient.name}</strong><small>{recipient.email}</small></span></label>)}</div><div className="custom-recipient"><Label htmlFor="custom-email">Other email address <span>Optional</span></Label><Input id="custom-email" type="email" value={customRecipient} onChange={(event) => setCustomRecipient(event.target.value)} placeholder="name@example.com" /><small>Outside recipients receive the PDF but not access to the private Drive photo folder.</small></div>{deliveryResult && <div className="delivery-links"><a href={deliveryResult.reportUrl} target="_blank" rel="noreferrer"><FileDown size={16} /> Open PDF</a><a href={deliveryResult.photosUrl} target="_blank" rel="noreferrer"><ExternalLink size={16} /> View full photos</a></div>}</section></Screen>}
           {saveStatus && <div className={`save-status ${saveStatus}`} aria-live="polite">{saveStatus === "saving" ? <><Loader2 className="spin" /> Saving to Drive…</> : saveStatus === "saved" ? <><Check /> Saved to Drive{lastSavedAt ? ` at ${new Date(lastSavedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : ""}</> : <><AlertTriangle /> Drive autosave is unavailable. Your browser draft is preserved.</>}</div>}
           {message && <div className={`status-message ${message.includes("saved") ? "success" : ""}`}>{message}</div>}
-          {step > 0 && <nav className="page-actions"><Button variant="outline" onClick={() => setStep((value) => Math.max(0, value - 1))} disabled={busy}><ArrowLeft /> Back</Button>{step < 5 ? <Button onClick={step === 1 ? continueFromFacts : advanceStep} disabled={!canContinue || busy}>{busy ? <Loader2 className="spin" /> : <>Continue <ArrowRight /></>}</Button> : <div className="report-actions"><Button variant="outline" onClick={() => finishAnalysis(false)} disabled={busy}>{busy ? <Loader2 className="spin" /> : <><FileDown /> Generate PDF</>}</Button><Button onClick={() => finishAnalysis(true)} disabled={busy}>{busy ? <Loader2 className="spin" /> : <><Mail /> Generate PDF &amp; Email</>}</Button></div>}</nav>}
+          {step === 6 && <Screen title="Pre-Walk Summary" subtitle="Add optional context, then review the briefing and proposed changes before generating the report.">
+            <div className="pre-walk">
+              <Label htmlFor="evaluator-notes">Evaluator notes (optional)</Label>
+              <textarea id="evaluator-notes" rows={5} maxLength={3000} disabled={busy} value={analysis.evaluatorNotes || ""} placeholder="Seller context, access, or scheduled walk date and time" onChange={(event) => { const evaluatorNotes = event.target.value; setAnalysis((current) => ({...current, evaluatorNotes, preWalkSummary: undefined})); }} />
+              <Label htmlFor="pre-walk-files">Add files (optional)</Label>
+              <Input id="pre-walk-files" type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif" disabled={busy} onChange={(event) => { void addPreWalkFiles(event.target.files); event.target.value = ""; }} />
+              <small>Up to 10 photos or screenshots, 15 MB each. Originals are saved with the analysis.</small>
+              {(analysis.uploadedImages || []).filter((image) => image.kind === "prewalk").map((image, index) => <a key={image.fileId} href={image.viewUrl} target="_blank" rel="noreferrer">Photo {index + 1}: {image.name}</a>)}
+              <Button onClick={preparePreWalk} disabled={busy}>{analysis.preWalkSummary ? "Refresh Pre-Walk Summary" : "Prepare Pre-Walk Summary"}</Button>
+              {busy && researchPhase && <ResearchProgress phase={researchPhase} seconds={elapsedSeconds} />}
+              {analysis.preWalkSummary && <><div className="pre-walk-preview">{analysis.preWalkSummary.text}</div>
+                {analysis.preWalkSummary.changes.length > 0 && <section><h3>Proposed changes — not applied</h3><p>Review these against the saved analysis before building the report.</p><ul>{analysis.preWalkSummary.changes.map((change, index) => <li key={index}>{change}</li>)}</ul></section>}
+                {deliveryResult && <div className="delivery-links"><a href={deliveryResult.reportUrl} target="_blank" rel="noreferrer">Open PDF</a><a href={deliveryResult.photosUrl} target="_blank" rel="noreferrer">View full photos</a></div>}
+              </>}
+            </div>
+          </Screen>}
+          {step > 0 && <nav className="page-actions"><Button variant="outline" onClick={() => setStep((value) => Math.max(0, value - 1))} disabled={busy}><ArrowLeft /> Back</Button>{step < 6 ? <Button onClick={step === 1 ? continueFromFacts : advanceStep} disabled={!canContinue || busy}>{busy ? <Loader2 className="spin" /> : <>Continue <ArrowRight /></>}</Button> : <div className="report-actions"><Button variant="outline" onClick={() => finishAnalysis(false)} disabled={busy || !analysis.preWalkSummary}>{busy ? <Loader2 className="spin" /> : <><FileDown /> Generate PDF</>}</Button><Button onClick={() => finishAnalysis(true)} disabled={busy || !analysis.preWalkSummary}>{busy ? <Loader2 className="spin" /> : <><Mail /> Generate PDF &amp; Email</>}</Button></div>}</nav>}
         </div>
       </section>
       <Dialog open={archiveOpen} onOpenChange={setArchiveOpen}><DialogContent className="archive-dialog"><DialogHeader><DialogTitle>Open Previous Analysis</DialogTitle></DialogHeader>{archiveBusy ? <div className="archive-loading"><Loader2 className="spin" /> Loading archive…</div> : archiveItems.length ? <div className="archive-list">{archiveItems.map((item) => <button key={item.id} onClick={() => loadArchive(item.id)}><span><strong>{item.address}</strong><small>{new Date(item.createdAt).toLocaleString()}</small></span><span className="archive-range">{item.arvLow ? `${money(item.arvLow)}–${money(item.arvHigh || 0)}` : ""}<ChevronRight size={18} /></span></button>)}</div> : <p className="empty-archive">No saved Stage 2 analyses were found.</p>}</DialogContent></Dialog>

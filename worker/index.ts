@@ -3,7 +3,7 @@ import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } fr
 import handler from "vinext/server/app-router-entry";
 
 interface Env {
-  ASSETS: Fetcher;
+  ASSETS: { fetch(request: Request): Promise<Response> };
   STAGE2_API_URL: string;
   STAGE2_SUBMISSION_TOKEN: string;
   IMAGES: {
@@ -35,7 +35,7 @@ const worker = {
         if (!env.STAGE2_API_URL || !env.STAGE2_SUBMISSION_TOKEN) {
           return Response.json({ ok: false, error: "The Stage 2 analysis service is not configured." }, { status: 503 });
         }
-        const body = await request.json<Record<string, unknown>>();
+        const body = await request.json() as Record<string, unknown>;
         const upstream = await fetch(env.STAGE2_API_URL, {
           method: "POST",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
