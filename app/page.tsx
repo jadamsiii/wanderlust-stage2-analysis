@@ -16,9 +16,11 @@ type FactKey = "propertyType" | "bedrooms" | "fullBaths" | "halfBaths" | "square
 type Fact = { key: FactKey; label: string; aiValue: string; confirmedValue: string; conflict?: boolean; sources?: string[] };
 type EvidenceImage = { url: string; source?: string; date?: string; label?: string };
 type GradeRow = { label: string; value: string; confidence: Confidence; reason?: string; images?: EvidenceImage[] };
-type UploadedImage = { fileId: string; thumbnailFileId?: string; name: string; kind: "datascout" | "property" | "prewalk"; viewUrl: string; folderId: string };
-type PreWalkSummary = { text: string; walkDate?: string; changes: string[] };
+type UploadedImage = { fileId: string; thumbnailFileId?: string; name: string; kind: "datascout" | "property" | "prewalk" | "mastersuite"; viewUrl: string; folderId: string };
+type Comparison = { address: string; status: "matched" | "unreadable" | "wrong_property"; findings: string[]; verdict: "Master Suite" | "Wanderlust Stage 2" | "Mixed" | "Inconclusive"; confidence: "Low" | "Moderate" | "High"; reason: string; verify: string };
+type PreWalkSummary = { text: string; walkDate?: string; changes: string[]; comparison?: Comparison; masterSuiteFileId?: string };
 type PreWalkResult = {
+  comparison?: Comparison;
   walkDate?: string; walkTime?: string; notesLine?: string;
   watch?: {photo: number | null; observation: string; check: string}[];
   questions?: string[];
@@ -59,7 +61,14 @@ const RECIPIENTS = [
 
 function money(value: number) { return value ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(value) : "—"; }
 function formatPreWalk(analysis: Analysis, result: PreWalkResult): PreWalkSummary {
-  const clean = (value: unknown, max = 180) => typeof value === "string" ? value.trim().replace(/\s+/g, " ").slice(0, max) : "";
+  const clean = (value: unknown, max = 180) => {
+    const line = typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
+    if (line.length <= max) return line;
+    const end = line.lastIndexOf(" ", max - 1);
+    return end > 0 ? line.slice(0, end).trimEnd() + "…" : line;
+  };
+  // Preserve complete source URLs for the report renderer's labeled links.
+  const source = (value: string, fallback: string) => clean(value, 2048) || fallback;
   const list = <T,>(value: T[] | undefined): T[] => Array.isArray(value) ? value.filter(Boolean) : [];
   const notes = analysis.evaluatorNotes || "";
   const exact = (value: unknown) => { const line = clean(value, 60); return line && notes.includes(line) ? line : ""; };
@@ -68,14 +77,17 @@ function formatPreWalk(analysis: Analysis, result: PreWalkResult): PreWalkSummar
   const photos = (analysis.uploadedImages || []).filter((image) => image.kind === "prewalk");
   const get = (key: FactKey, suffix: string) => {
     const val = clean(analysis.facts.find((fact) => fact.key === key)?.confirmedValue);
-    return val && val.toLowerCase() !== "unknown" ? val + suffix : "";
+    if (!val || val.toLowerCase() === "unknown") return "";
+    if (key === "stories" && /\b(stor(?:y|ies)|levels?|floors?)\b/i.test(val)) return val;
+    if (key === "stories" && val === "1") return "1 story";
+    return val + suffix;
   };
   const occupancy = analysis.additional.find((row) => row.label === "Vacant")?.value || "Occupancy unknown";
   const listing = analysis.currentListing;
   const listingText = listing?.status === "On Market" ? "Listed" + (listing.price > 0 ? " at " + money(listing.price) : "")
     : listing?.status === "Not Listed" ? "Not listed" : "Listing status unverified";
   const conflicts = list(result.conflicts).slice(0, 8).filter((row) => clean(row.field) && clean(row.internal) && clean(row.public)).map((row) =>
-    `• ${clean(row.field)}: ${clean(row.internalSource, 100) || "Internal evidence"} says ${clean(row.internal, 90)}; ${clean(row.publicSource, 120) || "Public evidence"} says ${clean(row.public, 90)}.`);
+    `• ${clean(row.field)}: ${source(row.internalSource, "Internal evidence")} says ${clean(row.internal, 90)}; ${source(row.publicSource, "Public evidence")} says ${clean(row.public, 90)}.`);
   const watch = list(result.watch).slice(0, 6).filter((row) =>
     clean(row.observation) && clean(row.check) && (row.photo === null ? Boolean(notes.trim()) : Number.isInteger(row.photo) && row.photo >= 1 && row.photo <= photos.length)
   ).map((row) => `• ${row.photo === null ? "Evaluator notes" : "Photo " + row.photo}: ${clean(row.observation, 115)} — ${clean(row.check, 105)}`);
@@ -318,18 +330,24 @@ export default function Home() {
     }
   }
   async function preparePreWalk() {
+    const screenshot = analysis.uploadedImages?.find((image) => image.kind === "mastersuite");
+    if (!screenshot) return;
     setBusy(true); setMessage(""); beginResearch("Preparing Pre-Walk Summary");
     try {
       const draft = await persistDraft({ ...analysis, preWalkSummary: undefined });
       if (!draft.archiveFolderId) throw new Error("The analysis could not be saved to Drive.");
-      const result = await pollBackground<PreWalkResult>("startPreWalk", {analysis: draft}, {mode:"preWalk"});
-      const summary = formatPreWalk(draft, result);
+      const result = await pollBackground<PreWalkResult>("startPreWalk", {analysis: draft}, {mode:"preWalk",address:draft.address});
+      const comparison = result.comparison;
+      if (!comparison || comparison.status !== "matched" || !Array.isArray(comparison.findings) || !comparison.findings.length || comparison.findings.length > 8 || !comparison.findings.every((item) => typeof item === "string" && item.trim() && item.length <= 1000) || !["Master Suite","Wanderlust Stage 2","Mixed","Inconclusive"].includes(comparison.verdict) || !["Low","Moderate","High"].includes(comparison.confidence) || typeof comparison.reason !== "string" || !comparison.reason.trim() || typeof comparison.verify !== "string" || !comparison.verify.trim()) {
+        throw new Error(comparison?.status === "wrong_property" ? "This Master Suite screenshot is for a different property. Replace it with the screenshot for this address." : "Could not verify the address and read the Stage 2 results. Upload a clearer Master Suite screenshot showing both.");
+      }
+      const summary = { ...formatPreWalk(draft, result), comparison, masterSuiteFileId: screenshot.fileId };
       setAnalysis(await persistDraft({ ...draft, preWalkSummary: summary }));
     } catch (error) { setMessage(error instanceof Error ? error.message : "Unable to prepare the Pre-Walk Summary."); }
     finally { endResearch(); setBusy(false); }
   }
   async function finishAnalysis(sendEmail: boolean) {
-    if (!analysis.preWalkSummary) return;
+    if (!comparisonReady) return;
     setBusy(true); setMessage("");
     try {
       const completed = { ...analysis, status: "completed" as const, updatedAt: new Date().toISOString() };
@@ -341,6 +359,18 @@ export default function Home() {
       window.localStorage.removeItem(STORAGE_KEY);
       setMessage(sendEmail ? `Report saved and emailed to ${result.recipients.join(", ")}.` : "PDF report saved to the Stage 2 Analysis Archive.");
     } catch (error) { setMessage(error instanceof Error ? error.message : "Unable to generate the Stage 2 report."); } finally { setBusy(false); }
+  }
+  const masterSuiteImage = analysis.uploadedImages?.find((image) => image.kind === "mastersuite");
+  const comparisonReady = Boolean(masterSuiteImage && analysis.preWalkSummary?.comparison?.status === "matched" && analysis.preWalkSummary.masterSuiteFileId === masterSuiteImage.fileId);
+  async function addMasterSuite(file?: File) {
+    if (!file) return;
+    setBusy(true); setMessage("");
+    try {
+      const {image} = await archiveUpload(file, "mastersuite");
+      if (image.kind !== "mastersuite") throw new Error("Deploy the updated Stage 2 Apps Script first.");
+      setAnalysis(await persistDraft({...analysis, preWalkSummary:undefined,uploadedImages:[...(analysis.uploadedImages || []).filter((item) => item.kind !== "mastersuite"),image]}));
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Unable to upload Master Suite screenshot."); }
+    finally { setBusy(false); }
   }
   async function openArchive() {
     setArchiveOpen(true); setArchiveBusy(true);
@@ -366,7 +396,7 @@ export default function Home() {
     <main className="app-shell">
       <header className="app-header">
         <div className="brand-mark">W</div>
-        <div><p className="eyebrow">Wanderlust Intelligence Platform</p><h1>Stage 2 Analysis <span className="build-number">Build 11</span></h1></div>
+        <div><p className="eyebrow">Wanderlust Intelligence Platform</p><h1>Stage 2 Analysis <span className="build-number">Build 12</span></h1></div>
         <div className="header-actions"><Button variant="outline" onClick={openArchive}><FileArchive size={16} /> Open Previous</Button><Button variant="ghost" onClick={newAnalysis}>New Analysis</Button></div>
       </header>
       <section className="workspace">
@@ -398,21 +428,26 @@ export default function Home() {
           {message && <div className={`status-message ${message.includes("saved") ? "success" : ""}`}>{message}</div>}
           {step === 6 && <Screen title="Pre-Walk Summary" subtitle="Add optional context, then review the briefing and proposed changes before generating the report.">
             <div className="pre-walk">
+              <Label htmlFor="master-suite">Master Suite Stage 2 screenshot (required)</Label>
+              <Input id="master-suite" type="file" accept="image/jpeg,image/png,image/webp" disabled={busy} aria-required="true" onChange={(event) => {void addMasterSuite(event.target.files?.[0]);event.target.value = "";}} />
+              <small>One screenshot of the same property showing its address and Master Suite Stage 2 results. Uploading again replaces the selection.</small>
+              {masterSuiteImage && <a href={masterSuiteImage.viewUrl} target="_blank" rel="noreferrer">{masterSuiteImage.name}</a>}
               <Label htmlFor="evaluator-notes">Evaluator notes (optional)</Label>
               <textarea id="evaluator-notes" rows={5} maxLength={3000} disabled={busy} value={analysis.evaluatorNotes || ""} placeholder="Seller context, access, or scheduled walk date and time" onChange={(event) => { const evaluatorNotes = event.target.value; setAnalysis((current) => ({...current, evaluatorNotes, preWalkSummary: undefined})); }} />
               <Label htmlFor="pre-walk-files">Add files (optional)</Label>
               <Input id="pre-walk-files" type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif" disabled={busy} onChange={(event) => { void addPreWalkFiles(event.target.files); event.target.value = ""; }} />
               <small>Up to 10 photos or screenshots, 15 MB each. Originals are saved with the analysis.</small>
               {(analysis.uploadedImages || []).filter((image) => image.kind === "prewalk").map((image, index) => <a key={image.fileId} href={image.viewUrl} target="_blank" rel="noreferrer">Photo {index + 1}: {image.name}</a>)}
-              <Button onClick={preparePreWalk} disabled={busy}>{analysis.preWalkSummary ? "Refresh Pre-Walk Summary" : "Prepare Pre-Walk Summary"}</Button>
+              <Button onClick={preparePreWalk} disabled={busy || !masterSuiteImage}>{comparisonReady ? "Refresh Pre-Walk Summary" : "Prepare Pre-Walk Summary"}</Button>
               {busy && researchPhase && <ResearchProgress phase={researchPhase} seconds={elapsedSeconds} />}
               {analysis.preWalkSummary && <><div className="pre-walk-preview">{analysis.preWalkSummary.text}</div>
+                {comparisonReady && analysis.preWalkSummary.comparison && <section><h3>Master Suite vs. Wanderlust Stage 2</h3><ul>{analysis.preWalkSummary.comparison.findings.map((finding, i) => <li key={i}>{finding}</li>)}</ul><p><strong>Best-supported assessment:</strong> {analysis.preWalkSummary.comparison.verdict} ({analysis.preWalkSummary.comparison.confidence} confidence) — {analysis.preWalkSummary.comparison.reason}</p><p><strong>What to verify:</strong> {analysis.preWalkSummary.comparison.verify}</p></section>}
                 {analysis.preWalkSummary.changes.length > 0 && <section><h3>Proposed changes — not applied</h3><p>Review these against the saved analysis before building the report.</p><ul>{analysis.preWalkSummary.changes.map((change, index) => <li key={index}>{change}</li>)}</ul></section>}
                 {deliveryResult && <div className="delivery-links"><a href={deliveryResult.reportUrl} target="_blank" rel="noreferrer">Open PDF</a><a href={deliveryResult.photosUrl} target="_blank" rel="noreferrer">View full photos</a></div>}
               </>}
             </div>
           </Screen>}
-          {step > 0 && <nav className="page-actions"><Button variant="outline" onClick={() => setStep((value) => Math.max(0, value - 1))} disabled={busy}><ArrowLeft /> Back</Button>{step < 6 ? <Button onClick={step === 1 ? continueFromFacts : advanceStep} disabled={!canContinue || busy}>{busy ? <Loader2 className="spin" /> : <>Continue <ArrowRight /></>}</Button> : <div className="report-actions"><Button variant="outline" onClick={() => finishAnalysis(false)} disabled={busy || !analysis.preWalkSummary}>{busy ? <Loader2 className="spin" /> : <><FileDown /> Generate PDF</>}</Button><Button onClick={() => finishAnalysis(true)} disabled={busy || !analysis.preWalkSummary}>{busy ? <Loader2 className="spin" /> : <><Mail /> Generate PDF &amp; Email</>}</Button></div>}</nav>}
+          {step > 0 && <nav className="page-actions"><Button variant="outline" onClick={() => setStep((value) => Math.max(0, value - 1))} disabled={busy}><ArrowLeft /> Back</Button>{step < 6 ? <Button onClick={step === 1 ? continueFromFacts : advanceStep} disabled={!canContinue || busy}>{busy ? <Loader2 className="spin" /> : <>Continue <ArrowRight /></>}</Button> : <div className="report-actions"><Button variant="outline" onClick={() => finishAnalysis(false)} disabled={busy || !comparisonReady}>{busy ? <Loader2 className="spin" /> : <><FileDown /> Generate PDF</>}</Button><Button onClick={() => finishAnalysis(true)} disabled={busy || !comparisonReady}>{busy ? <Loader2 className="spin" /> : <><Mail /> Generate PDF &amp; Email</>}</Button></div>}</nav>}
         </div>
       </section>
       <Dialog open={archiveOpen} onOpenChange={setArchiveOpen}><DialogContent className="archive-dialog"><DialogHeader><DialogTitle>Open Previous Analysis</DialogTitle></DialogHeader>{archiveBusy ? <div className="archive-loading"><Loader2 className="spin" /> Loading archive…</div> : archiveItems.length ? <div className="archive-list">{archiveItems.map((item) => <button key={item.id} onClick={() => loadArchive(item.id)}><span><strong>{item.address}</strong><small>{new Date(item.createdAt).toLocaleString()}</small></span><span className="archive-range">{item.arvLow ? `${money(item.arvLow)}–${money(item.arvHigh || 0)}` : ""}<ChevronRight size={18} /></span></button>)}</div> : <p className="empty-archive">No saved Stage 2 analyses were found.</p>}</DialogContent></Dialog>

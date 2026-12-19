@@ -1,7 +1,8 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "wanderlust-stage-two-analysis",
+  "name": "wanderlust-stage2-analysis",
   "main": "./worker/index.ts",
+  "keep_vars": true,
   "compatibility_date": "2026-08-27",
   "compatibility_flags": ["nodejs_compat"]
 }
